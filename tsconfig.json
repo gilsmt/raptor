@@ -1,0 +1,65 @@
+{
+    "$schema": "https://json.schemastore.org/tsconfig",
+    "compilerOptions": {
+        /* Base Options: */
+        "target": "esnext",
+        "moduleDetection": "force",
+        "allowJs": true,
+        "inlineSources": false,
+        "isolatedModules": true,
+        "verbatimModuleSyntax": true,
+        "esModuleInterop": true,
+        "skipLibCheck": true,
+        "declarationMap": false,
+        "composite": false,
+
+        /* Strictness */
+        "checkJs": true,
+        "strict": true,
+        "alwaysStrict": true,
+        "useDefineForClassFields": true,
+        "noImplicitAny": true,
+        "allowUnreachableCode": false,
+        "allowUnusedLabels": false,
+        "forceConsistentCasingInFileNames": true,
+        "exactOptionalPropertyTypes": false,
+        "noFallthroughCasesInSwitch": true,
+        "noUnusedParameters": true,
+        "noUnusedLocals": true,
+        "noUncheckedIndexedAccess": false,
+        "noImplicitThis": true,
+        "noImplicitOverride": true,
+        "noEmitOnError": true,
+        "strictNullChecks": true,
+        "strictFunctionTypes": true,
+        "strictPropertyInitialization": true,
+        "allowSyntheticDefaultImports": true,
+        "useUnknownInCatchVariables": true,
+        "allowImportingTsExtensions": true,
+
+        /* Bundled projects */
+        "removeComments": true,
+        "lib": ["dom", "dom.iterable", "ESNext"],
+        "noEmit": true,
+        "types": ["node", "bun", "react", "react-dom", "next"],
+        "module": "ESNext",
+        "moduleResolution": "bundler",
+        "jsx": "react-jsx",
+        "resolveJsonModule": true,
+        "resolvePackageJsonExports": true,
+        "preserveWatchOutput": true,
+        "incremental": true,
+
+        /* Path Aliases */
+        "paths": { "@/*": ["./*"] },
+        "plugins": [{ "name": "next" }]
+    },
+    "include": [
+        "*.d.ts",
+        "**/*.ts",
+        "**/*.tsx",
+        ".next/types/**/*.ts",
+        ".next/dev/types/**/*.ts"
+    ],
+    "exclude": ["node_modules"]
+}
