@@ -3,7 +3,15 @@
 import * as React from "react";
 import * as THREE from "three";
 import { Pane } from "tweakpane";
-import type { Bundle, Draw, FrameLoopHandle, Gpu, Surface, Target } from "vgpu";
+import type {
+    Bundle,
+    Draw,
+    FrameLoopHandle,
+    FramePass,
+    Gpu,
+    Surface,
+    Target,
+} from "vgpu";
 import {
     bundle,
     clock,
@@ -309,7 +317,7 @@ function threeGeometryToVgpu(
             ),
         });
     } else {
-        const count = posAttr.count;
+        const { count } = posAttr;
         const dummy = new Float32Array(count * 3);
         for (let i = 0; i < count; i++) {
             dummy[i * 3 + 1] = 1; // (0,1,0)
@@ -408,6 +416,600 @@ function DebugPanel(props: {
     );
 }
 
+function frameModel(
+    cloned: THREE.Group,
+    cam: PerspectiveCamera,
+    controls: OrbitControls | undefined
+) {
+    const fireBox = new THREE.Box3();
+    const anyBox = new THREE.Box3();
+    cloned.traverse((child) => {
+        if (!(child instanceof THREE.Mesh)) {
+            return;
+        }
+        child.geometry.computeBoundingBox();
+        const b = child.geometry.boundingBox;
+        if (!b) {
+            return;
+        }
+        child.updateWorldMatrix(true, false);
+        const worldBox = b.clone().applyMatrix4(child.matrixWorld);
+        anyBox.union(worldBox);
+        const mats = Array.isArray(child.material)
+            ? child.material
+            : [child.material];
+        if (!mats.some((m) => isRocketFireMaterial(m as THREE.Material))) {
+            return;
+        }
+        fireBox.union(worldBox);
+    });
+    const boxForCam = fireBox.isEmpty() ? anyBox : fireBox;
+    if (!boxForCam.isEmpty()) {
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        boxForCam.getCenter(center);
+        boxForCam.getSize(size);
+        const distance = size.length() * 0.9; // match Bounds margin 0.9
+        if (
+            size.x > Number.EPSILON ||
+            size.y > Number.EPSILON ||
+            size.z > Number.EPSILON
+        ) {
+            const offset = perpendicularCameraOffset(size, distance);
+            const camPos = center.clone().add(offset);
+            cam.set({ position: [camPos.x, camPos.y, camPos.z] });
+            cam.lookAt([center.x, center.y, center.z]);
+            try {
+                controls?.set({
+                    target: [center.x, center.y, center.z],
+                });
+            } catch (error) {
+                console.warn("[vgpu] orbit target update failed", error);
+            }
+        }
+    }
+}
+
+function mountScene(
+    canvas: HTMLCanvasElement,
+    debugRef: React.RefObject<DebugState>
+) {
+    let disposed = false;
+    let gpu: Gpu | undefined;
+    let canvasSurface: Surface | undefined;
+    let sceneTarget: Target | undefined;
+    let frameHandle: FrameLoopHandle | undefined;
+    let controls: OrbitControls | undefined;
+    let cam: PerspectiveCamera | undefined;
+    let unsubResize: (() => void) | undefined;
+    const fireEntries: FireEntry[] = [];
+    const opaqueEntries: OpaqueEntry[] = [];
+    const geometries: ReturnType<typeof geometry>[] = [];
+
+    let fallbackFireGeo: ReturnType<typeof geometry> | undefined;
+    let fallbackFireDraw: Draw | undefined;
+
+    function addModelMesh(child: THREE.Object3D) {
+        if (!(child instanceof THREE.Mesh)) {
+            return;
+        }
+        const mats = Array.isArray(child.material)
+            ? child.material
+            : [child.material];
+        const isFire = mats.some((m) =>
+            isRocketFireMaterial(m as THREE.Material)
+        );
+
+        child.updateWorldMatrix(true, false);
+        const modelMtx = child.matrixWorld.clone();
+        const modelInv = modelMtx.clone().invert();
+        const modelArray = new Float32Array(
+            modelMtx.elements as unknown as number[]
+        );
+
+        if (!isFire) {
+            const vgpuGeo = threeGeometryToVgpu(
+                gpu!,
+                child.geometry as THREE.BufferGeometry,
+                child.name || "rocket-mesh"
+            );
+            geometries.push(vgpuGeo);
+            const opaqueDraw = draw(gpu!, {
+                cull: "back",
+                depth: { compare: "less-equal", write: true },
+                geometry: vgpuGeo,
+                label: `rocket-opaque-${child.name || "mesh"}`,
+                set: {
+                    camera: {
+                        viewProjection: cam!.viewProjection,
+                        worldPosition: cam!.worldPosition,
+                    },
+                    material: {
+                        color: [0.8, 0.8, 0.8],
+                        metalness: 1,
+                        roughness: 0.290_909_111_499_786_4,
+                    },
+                    model: { model: modelArray },
+                },
+                shader: OPAQUE_WGSL,
+            });
+            opaqueDraw
+                .compile(sceneTarget!)
+                .catch((error) =>
+                    console.warn("[vgpu] pipeline warmup failed", error)
+                );
+            opaqueEntries.push({
+                draw: opaqueDraw,
+                geometry: vgpuGeo,
+                modelMatrix: modelMtx,
+            });
+            return;
+        }
+        child.geometry.computeBoundingBox();
+        const bounds = child.geometry.boundingBox?.clone();
+        if (!bounds) {
+            return;
+        }
+        const boundsMin = bounds.min.clone();
+        const boundsMax = bounds.max.clone();
+        const jetAxis = jetAxisFromBounds(boundsMin, boundsMax);
+        const posAttr = child.geometry.getAttribute("position") as
+            | THREE.BufferAttribute
+            | undefined;
+        if (!posAttr) {
+            return;
+        }
+        const posData = new Float32Array(
+            posAttr.array as unknown as ArrayLike<number>
+        );
+        const idxAttr = child.geometry.getIndex();
+        const fireIndices = idxAttr
+            ? new Uint32Array(idxAttr.array as unknown as ArrayLike<number>)
+            : undefined;
+        const fireGeo = geometry(gpu!, {
+            buffers: [
+                {
+                    attributes: { position: "float32x3" },
+                    data: posData as unknown as ArrayBufferView,
+                },
+            ],
+            ...(fireIndices ? { indices: fireIndices } : {}),
+            label: `fire-${child.name || "mesh"}`,
+        } as unknown as Parameters<typeof geometry>[1]);
+        geometries.push(fireGeo);
+        const fireDraw = draw(gpu!, {
+            blend: "alpha",
+            constants: { MARCH_STEPS: 48 },
+            cull: "none",
+            depth: { compare: "less-equal", write: false },
+            geometry: fireGeo,
+            label: `rocket-fire-${child.name || "mesh"}`,
+            set: {
+                camera: { viewProjection: cam!.viewProjection },
+                fire: {
+                    boundsMax: [boundsMax.x, boundsMax.y, boundsMax.z],
+                    boundsMin: [boundsMin.x, boundsMin.y, boundsMin.z],
+                    brightnessExponent: DEFAULTS.brightnessExponential,
+                    brightnessMultiplier: DEFAULTS.brightnessMultiplier,
+                    cameraLocal: [0, 0, 0], // updated per frame via inverse(model)*camPos
+                    coneOffset: DEFAULTS.coneOffset,
+                    cones: debugRef.current.cones,
+                    jetAxis: [jetAxis.x, jetAxis.y, jetAxis.z],
+                    leadingColor: [
+                        debugRef.current.leadingColor.r,
+                        debugRef.current.leadingColor.g,
+                        debugRef.current.leadingColor.b,
+                        1,
+                    ],
+                    throttle: debugRef.current.throttle,
+                    time: 0,
+                    trailingColor: [
+                        debugRef.current.trailingColor.r,
+                        debugRef.current.trailingColor.g,
+                        debugRef.current.trailingColor.b,
+                        1,
+                    ],
+                    turbulenceFactor: DEFAULTS.turbulenceFactor,
+                },
+                model: { model: modelArray },
+            },
+            shader: ROCKET_FIRE_WGSL,
+        });
+        fireDraw
+            .compile(sceneTarget!)
+            .catch((error) =>
+                console.warn("[vgpu] pipeline warmup failed", error)
+            );
+        fireEntries.push({
+            boundsMax,
+            boundsMin,
+            cameraLocal: new THREE.Vector3(),
+            draw: fireDraw,
+            geometry: fireGeo,
+            jetAxis,
+            modelMatrix: modelMtx,
+            modelMatrixInv: modelInv,
+        });
+    }
+
+    async function start() {
+        try {
+            gpu = await init();
+        } catch (e) {
+            console.error("[vgpu] init failed — WebGPU unavailable", e);
+            return;
+        }
+        if (disposed) {
+            gpu.dispose();
+            return;
+        }
+
+        canvasSurface = surface(gpu, canvas, { dpr: [1, 2] });
+        const [initialWidth, initialHeight] = canvasSurface.size;
+        sceneTarget = target(gpu, {
+            depth: true,
+            size: [initialWidth, initialHeight],
+        });
+
+        cam = perspectiveCamera({
+            aspect: initialWidth / initialHeight,
+            far: 100,
+            fov: 45,
+            near: 0.1,
+            position: [1.65, 0.26, 0],
+            target: [0, 0, 0],
+        });
+
+        controls = orbitControls(cam, {
+            damping: 0,
+            distance: { max: 5, min: 3 },
+            element: canvas,
+            pitch: { max: Math.PI * 0.92 },
+        });
+
+        unsubResize = canvasSurface.onResize(({ width, height }) => {
+            if (disposed || !cam || !sceneTarget) {
+                return;
+            }
+            sceneTarget.resize([width, height]);
+            cam.set({ aspect: width / height });
+        });
+
+        const present = effect(gpu, PRESENT_WGSL, {
+            label: "present",
+            set: {
+                sceneSamp: sampler(gpu, {
+                    magFilter: "linear",
+                    minFilter: "linear",
+                }),
+                sceneTex: sceneTarget.color,
+            },
+        });
+
+        const fallbackBoundsMin = new THREE.Vector3(-0.25, -0.8, -0.25);
+        const fallbackBoundsMax = new THREE.Vector3(0.25, 0.8, 0.25);
+
+        function buildBoundsBoxGeometry(
+            g: Gpu,
+            min: THREE.Vector3,
+            max: THREE.Vector3
+        ) {
+            const sx = min.x,
+                sy = min.y,
+                sz = min.z;
+            const ex = max.x,
+                ey = max.y,
+                ez = max.z;
+            const positions = new Float32Array([
+                sx,
+                sy,
+                sz,
+                ex,
+                sy,
+                sz,
+                ex,
+                ey,
+                sz,
+                sx,
+                ey,
+                sz, // -Z
+                sx,
+                sy,
+                ez,
+                ex,
+                sy,
+                ez,
+                ex,
+                ey,
+                ez,
+                sx,
+                ey,
+                ez, // +Z
+            ]);
+            const indices = new Uint32Array([
+                0,
+                1,
+                2,
+                0,
+                2,
+                3, // -Z
+                4,
+                6,
+                5,
+                4,
+                7,
+                6, // +Z (winding)
+                0,
+                4,
+                5,
+                0,
+                5,
+                1, // -Y
+                2,
+                6,
+                7,
+                2,
+                7,
+                3, // +Y
+                0,
+                3,
+                7,
+                0,
+                7,
+                4, // -X
+                1,
+                5,
+                6,
+                1,
+                6,
+                2, // +X
+            ]);
+            return geometry(g, {
+                buffers: [
+                    {
+                        attributes: { position: "float32x3" },
+                        data: positions,
+                    },
+                ],
+                indices,
+                label: "fire-bounds-box",
+            });
+        }
+
+        fallbackFireGeo = buildBoundsBoxGeometry(
+            gpu,
+            fallbackBoundsMin,
+            fallbackBoundsMax
+        );
+        geometries.push(fallbackFireGeo);
+        const jetAxisFallback = jetAxisFromBounds(
+            fallbackBoundsMin,
+            fallbackBoundsMax
+        );
+        fallbackFireDraw = draw(gpu, {
+            blend: "alpha",
+            constants: { MARCH_STEPS: 48 },
+            cull: "none",
+            depth: { compare: "less-equal", write: false },
+            geometry: fallbackFireGeo,
+            label: "rocket-fire-fallback",
+            set: {
+                camera: { viewProjection: cam.viewProjection },
+                fire: {
+                    boundsMax: [
+                        fallbackBoundsMax.x,
+                        fallbackBoundsMax.y,
+                        fallbackBoundsMax.z,
+                    ],
+                    boundsMin: [
+                        fallbackBoundsMin.x,
+                        fallbackBoundsMin.y,
+                        fallbackBoundsMin.z,
+                    ],
+                    brightnessExponent: DEFAULTS.brightnessExponential,
+                    brightnessMultiplier: DEFAULTS.brightnessMultiplier,
+                    cameraLocal: [1.65, 0.26, 0],
+                    coneOffset: DEFAULTS.coneOffset,
+                    cones: DEFAULTS.cones,
+                    jetAxis: [
+                        jetAxisFallback.x,
+                        jetAxisFallback.y,
+                        jetAxisFallback.z,
+                    ],
+                    leadingColor: [...DEFAULTS.leadingColor],
+                    throttle: DEFAULTS.throttle,
+                    time: 0,
+                    trailingColor: [...DEFAULTS.trailingColor],
+                    turbulenceFactor: DEFAULTS.turbulenceFactor,
+                },
+                model: {
+                    model: new Float32Array([
+                        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                    ]),
+                },
+            },
+            shader: ROCKET_FIRE_WGSL,
+        });
+
+        try {
+            const { GLTFLoader } = await import(
+                "three/addons/loaders/GLTFLoader.js"
+            );
+            const loader = new GLTFLoader();
+            const gltf: { scene: THREE.Group } = await new Promise(
+                (resolve, reject) => {
+                    loader.load(
+                        GLTF_PATH,
+                        resolve as never,
+                        undefined,
+                        reject as never
+                    );
+                }
+            );
+            if (disposed || !gpu || !cam) {
+                return;
+            }
+
+            const cloned = gltf.scene.clone(true);
+            frameModel(cloned, cam, controls);
+            cloned.traverse(addModelMesh);
+        } catch (e) {
+            console.warn(
+                "[vgpu] GLTF load failed, using fallback fire volume",
+                e
+            );
+        }
+
+        if (disposed) {
+            return;
+        }
+        let opaqueBundle: Bundle | undefined;
+        if (opaqueEntries.length > 0) {
+            try {
+                opaqueBundle = bundle(gpu, { target: sceneTarget }, (b) => {
+                    for (const e of opaqueEntries) {
+                        b.draw(e.draw);
+                    }
+                });
+            } catch (error) {
+                console.warn("[vgpu] using individual draws", error);
+            }
+        }
+
+        function renderScenePass(pass: FramePass) {
+            if (opaqueBundle) {
+                pass.bundles(opaqueBundle);
+            } else {
+                for (const e of opaqueEntries) {
+                    pass.draw(e.draw);
+                }
+            }
+            if (fireEntries.length === 0 && fallbackFireDraw) {
+                pass.draw(fallbackFireDraw);
+            } else {
+                for (const e of fireEntries) {
+                    pass.draw(e.draw);
+                }
+            }
+        }
+        const t = clock(gpu);
+        frameHandle = frameLoop(gpu, (frame) => {
+            if (disposed || !cam) {
+                return;
+            }
+            controls?.update(t.deltaTime);
+
+            const { throttle } = debugRef.current;
+            const fireTime = t.time;
+            const camWorldPos = new THREE.Vector3().fromArray(
+                cam.worldPosition
+            );
+
+            if (fallbackFireDraw && fireEntries.length === 0) {
+                fallbackFireDraw.set({
+                    camera: { viewProjection: cam!.viewProjection },
+                    fire: {
+                        cameraLocal: [
+                            camWorldPos.x,
+                            camWorldPos.y,
+                            camWorldPos.z,
+                        ],
+                        cones: debugRef.current.cones,
+                        leadingColor: [
+                            debugRef.current.leadingColor.r,
+                            debugRef.current.leadingColor.g,
+                            debugRef.current.leadingColor.b,
+                            1,
+                        ],
+                        throttle,
+                        time: fireTime,
+                        trailingColor: [
+                            debugRef.current.trailingColor.r,
+                            debugRef.current.trailingColor.g,
+                            debugRef.current.trailingColor.b,
+                            1,
+                        ],
+                    },
+                });
+            }
+            for (const e of fireEntries) {
+                const camLocal = camWorldPos
+                    .clone()
+                    .applyMatrix4(e.modelMatrixInv);
+                e.cameraLocal.copy(camLocal);
+                e.draw.set({
+                    camera: { viewProjection: cam!.viewProjection },
+                    fire: {
+                        cameraLocal: [camLocal.x, camLocal.y, camLocal.z],
+                        cones: debugRef.current.cones,
+                        leadingColor: [
+                            debugRef.current.leadingColor.r,
+                            debugRef.current.leadingColor.g,
+                            debugRef.current.leadingColor.b,
+                            1,
+                        ],
+                        throttle,
+                        time: fireTime,
+                        trailingColor: [
+                            debugRef.current.trailingColor.r,
+                            debugRef.current.trailingColor.g,
+                            debugRef.current.trailingColor.b,
+                            1,
+                        ],
+                    },
+                });
+            }
+            for (const e of opaqueEntries) {
+                e.draw.set({
+                    camera: {
+                        viewProjection: cam!.viewProjection,
+                        worldPosition: cam!.worldPosition,
+                    },
+                });
+            }
+
+            frame.pass(
+                {
+                    clear: [0.02, 0.02, 0.05, 1],
+                    clearDepth: 1,
+                    target: sceneTarget!,
+                },
+                renderScenePass
+            );
+            present.set({ sceneTex: sceneTarget!.color });
+            frame.pass(canvasSurface!, present);
+        });
+    }
+    start().catch((error) => console.error("[vgpu] scene setup failed", error));
+
+    return () => {
+        disposed = true;
+        frameHandle?.stop();
+        try {
+            controls?.dispose();
+        } catch (error) {
+            console.warn("[vgpu] cleanup failed", error);
+        }
+        try {
+            unsubResize?.();
+        } catch (error) {
+            console.warn("[vgpu] cleanup failed", error);
+        }
+        for (const g of geometries) {
+            try {
+                g.destroy();
+            } catch (error) {
+                console.warn("[vgpu] cleanup failed", error);
+            }
+        }
+        try {
+            gpu?.dispose();
+        } catch (error) {
+            console.warn("[vgpu] cleanup failed", error);
+        }
+    };
+}
+
 export function Scene() {
     const canvasRef = React.useRef<HTMLCanvasElement>(null);
     const [debug, setDebug] = React.useState<DebugState>(() =>
@@ -443,649 +1045,9 @@ export function Scene() {
     }, [debug.engineAudioEnabled, debug.throttle]);
 
     React.useEffect(() => {
-        const canvas = canvasRef.current;
-        if (canvas === null) {
-            return;
+        if (canvasRef.current) {
+            return mountScene(canvasRef.current, debugRef);
         }
-        let disposed = false;
-        let gpu: Gpu | undefined;
-        let canvasSurface: Surface | undefined;
-        let sceneTarget: Target | undefined;
-        let frameHandle: FrameLoopHandle | undefined;
-        let controls: OrbitControls | undefined;
-        let cam: PerspectiveCamera | undefined;
-        let unsubResize: (() => void) | undefined;
-        const fireEntries: FireEntry[] = [];
-        const opaqueEntries: OpaqueEntry[] = [];
-        const geometries: Array<ReturnType<typeof geometry>> = [];
-
-        let fallbackFireGeo: ReturnType<typeof geometry> | undefined;
-        let fallbackFireDraw: Draw | undefined;
-
-        void (async () => {
-            try {
-                gpu = await init();
-            } catch (e) {
-                console.error("[vgpu] init failed — WebGPU unavailable", e);
-                return;
-            }
-            if (disposed) {
-                gpu.dispose();
-                return;
-            }
-
-            canvasSurface = surface(gpu, canvas, { dpr: [1, 2] });
-            const [initialWidth, initialHeight] = canvasSurface.size;
-            sceneTarget = target(gpu, {
-                depth: true,
-                size: [initialWidth, initialHeight],
-            });
-
-            cam = perspectiveCamera({
-                aspect: initialWidth / initialHeight,
-                far: 100,
-                fov: 45,
-                near: 0.1,
-                position: [1.65, 0.26, 0],
-                target: [0, 0, 0],
-            });
-
-            controls = orbitControls(cam, {
-                damping: 0,
-                distance: { max: 5, min: 3 },
-                element: canvas,
-                pitch: { max: Math.PI * 0.92 },
-            });
-
-            unsubResize = canvasSurface.onResize(({ width, height }) => {
-                if (disposed || !cam || !sceneTarget) {
-                    return;
-                }
-                sceneTarget.resize([width, height]);
-                cam.set({ aspect: width / height });
-            });
-
-            const present = effect(gpu, PRESENT_WGSL, {
-                label: "present",
-                set: {
-                    sceneSamp: sampler(gpu, {
-                        magFilter: "linear",
-                        minFilter: "linear",
-                    }),
-                    sceneTex: sceneTarget.color,
-                },
-            });
-
-            const fallbackBoundsMin = new THREE.Vector3(-0.25, -0.8, -0.25);
-            const fallbackBoundsMax = new THREE.Vector3(0.25, 0.8, 0.25);
-
-            function buildBoundsBoxGeometry(
-                g: Gpu,
-                min: THREE.Vector3,
-                max: THREE.Vector3
-            ) {
-                const sx = min.x,
-                    sy = min.y,
-                    sz = min.z;
-                const ex = max.x,
-                    ey = max.y,
-                    ez = max.z;
-                const positions = new Float32Array([
-                    sx,
-                    sy,
-                    sz,
-                    ex,
-                    sy,
-                    sz,
-                    ex,
-                    ey,
-                    sz,
-                    sx,
-                    ey,
-                    sz, // -Z
-                    sx,
-                    sy,
-                    ez,
-                    ex,
-                    sy,
-                    ez,
-                    ex,
-                    ey,
-                    ez,
-                    sx,
-                    ey,
-                    ez, // +Z
-                ]);
-                const indices = new Uint32Array([
-                    0,
-                    1,
-                    2,
-                    0,
-                    2,
-                    3, // -Z
-                    4,
-                    6,
-                    5,
-                    4,
-                    7,
-                    6, // +Z (winding)
-                    0,
-                    4,
-                    5,
-                    0,
-                    5,
-                    1, // -Y
-                    2,
-                    6,
-                    7,
-                    2,
-                    7,
-                    3, // +Y
-                    0,
-                    3,
-                    7,
-                    0,
-                    7,
-                    4, // -X
-                    1,
-                    5,
-                    6,
-                    1,
-                    6,
-                    2, // +X
-                ]);
-                return geometry(g, {
-                    buffers: [
-                        {
-                            attributes: { position: "float32x3" },
-                            data: positions,
-                        },
-                    ],
-                    indices,
-                    label: "fire-bounds-box",
-                });
-            }
-
-            fallbackFireGeo = buildBoundsBoxGeometry(
-                gpu,
-                fallbackBoundsMin,
-                fallbackBoundsMax
-            );
-            geometries.push(fallbackFireGeo);
-            const jetAxisFallback = jetAxisFromBounds(
-                fallbackBoundsMin,
-                fallbackBoundsMax
-            );
-            fallbackFireDraw = draw(gpu, {
-                blend: "alpha",
-                constants: { MARCH_STEPS: 48 },
-                cull: "none",
-                depth: { compare: "less-equal", write: false },
-                geometry: fallbackFireGeo,
-                label: "rocket-fire-fallback",
-                set: {
-                    camera: { viewProjection: cam.viewProjection },
-                    fire: {
-                        boundsMax: [
-                            fallbackBoundsMax.x,
-                            fallbackBoundsMax.y,
-                            fallbackBoundsMax.z,
-                        ],
-                        boundsMin: [
-                            fallbackBoundsMin.x,
-                            fallbackBoundsMin.y,
-                            fallbackBoundsMin.z,
-                        ],
-                        brightnessExponent: DEFAULTS.brightnessExponential,
-                        brightnessMultiplier: DEFAULTS.brightnessMultiplier,
-                        cameraLocal: [1.65, 0.26, 0],
-                        coneOffset: DEFAULTS.coneOffset,
-                        cones: DEFAULTS.cones,
-                        jetAxis: [
-                            jetAxisFallback.x,
-                            jetAxisFallback.y,
-                            jetAxisFallback.z,
-                        ],
-                        leadingColor: [...DEFAULTS.leadingColor],
-                        throttle: DEFAULTS.throttle,
-                        time: 0,
-                        trailingColor: [...DEFAULTS.trailingColor],
-                        turbulenceFactor: DEFAULTS.turbulenceFactor,
-                    },
-                    model: {
-                        model: new Float32Array([
-                            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
-                        ]),
-                    },
-                },
-                shader: ROCKET_FIRE_WGSL,
-            });
-
-            try {
-                const { GLTFLoader } = await import(
-                    "three/addons/loaders/GLTFLoader.js"
-                );
-                const loader = new GLTFLoader();
-                const gltf: { scene: THREE.Group } = await new Promise(
-                    (resolve, reject) => {
-                        loader.load(
-                            GLTF_PATH,
-                            resolve as never,
-                            undefined,
-                            reject as never
-                        );
-                    }
-                );
-                if (disposed || !gpu || !cam) {
-                    return;
-                }
-
-                const cloned = gltf.scene.clone(true);
-                cloned.traverse((child) => {
-                    if (!(child instanceof THREE.Mesh)) {
-                        return;
-                    }
-                    const mats = Array.isArray(child.material)
-                        ? child.material
-                        : [child.material];
-                    for (const m of mats) {
-                        if (isRocketFireMaterial(m as THREE.Material)) {
-                            continue;
-                        }
-                        if (
-                            !(
-                                m instanceof THREE.MeshStandardMaterial ||
-                                m instanceof THREE.MeshPhysicalMaterial
-                            )
-                        ) {
-                            continue;
-                        }
-                        const st = m as THREE.MeshStandardMaterial;
-                        st.color.setRGB(
-                            0.800_000_011_920_929,
-                            0.800_000_011_920_929,
-                            0.800_000_011_920_929
-                        );
-                        st.metalness = 1.0;
-                        st.roughness = 0.290_909_111_499_786_4;
-                    }
-                });
-
-                const fireBox = new THREE.Box3();
-                const anyBox = new THREE.Box3();
-                cloned.traverse((child) => {
-                    if (!(child instanceof THREE.Mesh)) {
-                        return;
-                    }
-                    child.geometry.computeBoundingBox();
-                    const b = child.geometry.boundingBox;
-                    if (!b) {
-                        return;
-                    }
-                    child.updateWorldMatrix(true, false);
-                    const worldBox = b.clone().applyMatrix4(child.matrixWorld);
-                    anyBox.union(worldBox);
-                    const mats = Array.isArray(child.material)
-                        ? child.material
-                        : [child.material];
-                    if (
-                        !mats.some((m) =>
-                            isRocketFireMaterial(m as THREE.Material)
-                        )
-                    ) {
-                        return;
-                    }
-                    fireBox.union(worldBox);
-                });
-                const boxForCam = fireBox.isEmpty() ? anyBox : fireBox;
-                if (!boxForCam.isEmpty()) {
-                    const center = new THREE.Vector3();
-                    const size = new THREE.Vector3();
-                    boxForCam.getCenter(center);
-                    boxForCam.getSize(size);
-                    const distance = size.length() * 0.9; // match Bounds margin 0.9
-                    if (
-                        size.x > Number.EPSILON ||
-                        size.y > Number.EPSILON ||
-                        size.z > Number.EPSILON
-                    ) {
-                        const offset = perpendicularCameraOffset(
-                            size,
-                            distance
-                        );
-                        const camPos = center.clone().add(offset);
-                        cam.set({ position: [camPos.x, camPos.y, camPos.z] });
-                        cam.lookAt([center.x, center.y, center.z]);
-                        try {
-                            controls?.set({
-                                target: [center.x, center.y, center.z],
-                            });
-                        } catch {}
-                    }
-                }
-
-                cloned.traverse((child) => {
-                    if (!(child instanceof THREE.Mesh)) {
-                        return;
-                    }
-                    const mats = Array.isArray(child.material)
-                        ? child.material
-                        : [child.material];
-                    const isFire = mats.some((m) =>
-                        isRocketFireMaterial(m as THREE.Material)
-                    );
-
-                    child.updateWorldMatrix(true, false);
-                    const modelMtx = child.matrixWorld.clone();
-                    const modelInv = modelMtx.clone().invert();
-                    const modelArray = new Float32Array(
-                        modelMtx.elements as unknown as number[]
-                    );
-
-                    if (isFire) {
-                        child.geometry.computeBoundingBox();
-                        const bounds = child.geometry.boundingBox?.clone();
-                        if (!bounds) {
-                            return;
-                        }
-                        const boundsMin = bounds.min.clone();
-                        const boundsMax = bounds.max.clone();
-                        const jetAxis = jetAxisFromBounds(boundsMin, boundsMax);
-                        const posAttr = child.geometry.getAttribute(
-                            "position"
-                        ) as THREE.BufferAttribute | undefined;
-                        if (!posAttr) {
-                            return;
-                        }
-                        const posData = new Float32Array(
-                            posAttr.array as unknown as ArrayLike<number>
-                        );
-                        const idxAttr = child.geometry.getIndex();
-                        const fireIndices = idxAttr
-                            ? new Uint32Array(
-                                  idxAttr.array as unknown as ArrayLike<number>
-                              )
-                            : undefined;
-                        const fireGeo = geometry(gpu!, {
-                            buffers: [
-                                {
-                                    attributes: { position: "float32x3" },
-                                    data: posData as unknown as ArrayBufferView,
-                                },
-                            ],
-                            ...(fireIndices ? { indices: fireIndices } : {}),
-                            label: `fire-${child.name || "mesh"}`,
-                        } as unknown as Parameters<typeof geometry>[1]);
-                        geometries.push(fireGeo);
-                        const fireDraw = draw(gpu!, {
-                            blend: "alpha",
-                            constants: { MARCH_STEPS: 48 },
-                            cull: "none",
-                            depth: { compare: "less-equal", write: false },
-                            geometry: fireGeo,
-                            label: `rocket-fire-${child.name || "mesh"}`,
-                            set: {
-                                camera: { viewProjection: cam!.viewProjection },
-                                fire: {
-                                    boundsMax: [
-                                        boundsMax.x,
-                                        boundsMax.y,
-                                        boundsMax.z,
-                                    ],
-                                    boundsMin: [
-                                        boundsMin.x,
-                                        boundsMin.y,
-                                        boundsMin.z,
-                                    ],
-                                    brightnessExponent:
-                                        DEFAULTS.brightnessExponential,
-                                    brightnessMultiplier:
-                                        DEFAULTS.brightnessMultiplier,
-                                    cameraLocal: [0, 0, 0], // updated per frame via inverse(model)*camPos
-                                    coneOffset: DEFAULTS.coneOffset,
-                                    cones: debugRef.current.cones,
-                                    jetAxis: [jetAxis.x, jetAxis.y, jetAxis.z],
-                                    leadingColor: [
-                                        debugRef.current.leadingColor.r,
-                                        debugRef.current.leadingColor.g,
-                                        debugRef.current.leadingColor.b,
-                                        1,
-                                    ],
-                                    throttle: debugRef.current.throttle,
-                                    time: 0,
-                                    trailingColor: [
-                                        debugRef.current.trailingColor.r,
-                                        debugRef.current.trailingColor.g,
-                                        debugRef.current.trailingColor.b,
-                                        1,
-                                    ],
-                                    turbulenceFactor: DEFAULTS.turbulenceFactor,
-                                },
-                                model: { model: modelArray },
-                            },
-                            shader: ROCKET_FIRE_WGSL,
-                        });
-                        void fireDraw.compile(sceneTarget!).catch(() => {});
-                        fireEntries.push({
-                            boundsMax,
-                            boundsMin,
-                            cameraLocal: new THREE.Vector3(),
-                            draw: fireDraw,
-                            geometry: fireGeo,
-                            jetAxis,
-                            modelMatrix: modelMtx,
-                            modelMatrixInv: modelInv,
-                        });
-                    } else {
-                        const vgpuGeo = threeGeometryToVgpu(
-                            gpu!,
-                            child.geometry as THREE.BufferGeometry,
-                            child.name || "rocket-mesh"
-                        );
-                        geometries.push(vgpuGeo);
-                        let baseColor: [number, number, number] = [
-                            0.800_000_011_920_929, 0.800_000_011_920_929,
-                            0.800_000_011_920_929,
-                        ];
-                        let roughness = 0.290_909_111_499_786_4;
-                        let metalness = 1.0;
-                        for (const m of mats) {
-                            if (m instanceof THREE.MeshStandardMaterial) {
-                                baseColor = [m.color.r, m.color.g, m.color.b];
-                                ({ metalness, roughness } = m);
-                                break;
-                            }
-                        }
-                        const opaqueDraw = draw(gpu!, {
-                            cull: "back",
-                            depth: { compare: "less-equal", write: true },
-                            geometry: vgpuGeo,
-                            label: `rocket-opaque-${child.name || "mesh"}`,
-                            set: {
-                                camera: {
-                                    viewProjection: cam!.viewProjection,
-                                    worldPosition: cam!.worldPosition,
-                                },
-                                material: {
-                                    color: baseColor,
-                                    metalness,
-                                    roughness,
-                                },
-                                model: { model: modelArray },
-                            },
-                            shader: OPAQUE_WGSL,
-                        });
-                        void opaqueDraw.compile(sceneTarget!).catch(() => {});
-                        opaqueEntries.push({
-                            draw: opaqueDraw,
-                            geometry: vgpuGeo,
-                            modelMatrix: modelMtx,
-                        });
-                    }
-                });
-
-                if (
-                    fireEntries.length > 0 &&
-                    fallbackFireDraw &&
-                    fallbackFireGeo
-                ) {
-                    (
-                        fallbackFireDraw as unknown as { _disposed?: boolean }
-                    )._disposed = true;
-                }
-            } catch (e) {
-                console.warn(
-                    "[vgpu] GLTF load failed, using fallback fire volume",
-                    e
-                );
-            }
-
-            let opaqueBundle: Bundle | undefined;
-            if (opaqueEntries.length > 0) {
-                try {
-                    opaqueBundle = bundle(gpu, { target: sceneTarget }, (b) => {
-                        for (const e of opaqueEntries) {
-                            b.draw(e.draw);
-                        }
-                    });
-                } catch {}
-            }
-
-            const t = clock(gpu);
-            frameHandle = frameLoop(gpu, (frame) => {
-                if (disposed) {
-                    return;
-                }
-                if (controls && cam) {
-                    controls.update(t.deltaTime);
-                }
-
-                const { throttle } = debugRef.current;
-                const fireTime = t.time;
-                const camWorldPos = cam
-                    ? new THREE.Vector3(
-                          cam.worldPosition[0]!,
-                          cam.worldPosition[1]!,
-                          cam.worldPosition[2]!
-                      )
-                    : new THREE.Vector3(1.65, 0.26, 0);
-
-                if (fallbackFireDraw && fireEntries.length === 0) {
-                    fallbackFireDraw.set({
-                        camera: { viewProjection: cam!.viewProjection },
-                        fire: {
-                            cameraLocal: [
-                                camWorldPos.x,
-                                camWorldPos.y,
-                                camWorldPos.z,
-                            ],
-                            cones: debugRef.current.cones,
-                            leadingColor: [
-                                debugRef.current.leadingColor.r,
-                                debugRef.current.leadingColor.g,
-                                debugRef.current.leadingColor.b,
-                                1,
-                            ],
-                            throttle,
-                            time: fireTime,
-                            trailingColor: [
-                                debugRef.current.trailingColor.r,
-                                debugRef.current.trailingColor.g,
-                                debugRef.current.trailingColor.b,
-                                1,
-                            ],
-                        },
-                    });
-                }
-                for (const e of fireEntries) {
-                    const camLocal = camWorldPos
-                        .clone()
-                        .applyMatrix4(e.modelMatrixInv);
-                    e.cameraLocal.copy(camLocal);
-                    e.draw.set({
-                        camera: { viewProjection: cam!.viewProjection },
-                        fire: {
-                            cameraLocal: [camLocal.x, camLocal.y, camLocal.z],
-                            cones: debugRef.current.cones,
-                            leadingColor: [
-                                debugRef.current.leadingColor.r,
-                                debugRef.current.leadingColor.g,
-                                debugRef.current.leadingColor.b,
-                                1,
-                            ],
-                            throttle,
-                            time: fireTime,
-                            trailingColor: [
-                                debugRef.current.trailingColor.r,
-                                debugRef.current.trailingColor.g,
-                                debugRef.current.trailingColor.b,
-                                1,
-                            ],
-                        },
-                    });
-                }
-                for (const e of opaqueEntries) {
-                    e.draw.set({
-                        camera: {
-                            viewProjection: cam!.viewProjection,
-                            worldPosition: cam!.worldPosition,
-                        },
-                    });
-                }
-
-                if (!(sceneTarget && canvasSurface)) {
-                    return;
-                }
-
-                frame.pass(
-                    {
-                        clear: [0.02, 0.02, 0.05, 1],
-                        clearDepth: 1,
-                        target: sceneTarget,
-                    },
-                    (pass) => {
-                        if (opaqueBundle) {
-                            pass.bundles(opaqueBundle);
-                        } else {
-                            for (const e of opaqueEntries) {
-                                pass.draw(e.draw);
-                            }
-                        }
-                        if (fireEntries.length === 0 && fallbackFireDraw) {
-                            pass.draw(fallbackFireDraw);
-                        } else {
-                            for (const e of fireEntries) {
-                                pass.draw(e.draw);
-                            }
-                        }
-                    }
-                );
-                present.set({ sceneTex: sceneTarget.color });
-                frame.pass(canvasSurface, present);
-            });
-        })();
-
-        return () => {
-            disposed = true;
-            frameHandle?.stop();
-            try {
-                controls?.dispose();
-            } catch {}
-            try {
-                unsubResize?.();
-            } catch {}
-            for (const g of geometries) {
-                try {
-                    g.destroy();
-                } catch {}
-            }
-            try {
-                fallbackFireGeo?.destroy();
-            } catch {}
-            try {
-                gpu?.dispose();
-            } catch {}
-        };
     }, []);
 
     return (
