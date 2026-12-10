@@ -1,7 +1,7 @@
+import { cn } from "cn";
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import type * as React from "react";
-import { cn } from "../lib/cn";
 import "./globals.css";
 
 export const metadata: Metadata = {

@@ -1,6 +1,4 @@
-
 export const ROCKET_FIRE_WGSL = /* wgsl */ `
-
 struct CameraUniforms {
   viewProjection: mat4x4f,
 }
@@ -54,10 +52,10 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 
 const cRadianceScale: f32 = 0.45;
-const cVolumeDensityScale: f32 = 3.2;
-const cAlphaAbsorption: f32 = 1.15;
-override MARCH_STEPS: u32 = 24u;
-const cFbm6HalfInvNorm: f32 = 1.015873016; // 1 / (0.5+0.25+0.125+0.0625+0.03125+0.015625)
+const cVolumeDensityScale: f32 = 2.0;
+const cAlphaAbsorption: f32 = 0.9;
+override MARCH_STEPS: u32 = 48u;
+const cFbm15HalfInvNorm: f32 = 1.000030517578125;
 
 
 var<private> gInvSize: vec3f;
@@ -89,6 +87,18 @@ fn mixVec3(a: vec3f, b: vec3f, t: f32) -> vec3f {
 }
 fn mixVec4(a: vec4f, b: vec4f, t: f32) -> vec4f {
   return a * (1.0 - t) + b * t;
+}
+
+fn linearToSrgb(v: f32) -> f32 {
+  if (v <= 0.0031308) { return v * 12.92; }
+  return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+fn linearToSrgb3(c: vec3f) -> vec3f {
+  return vec3f(linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b));
+}
+fn tonemapAces(v: vec3f) -> vec3f {
+  let a: f32 = 2.51; let b: f32 = 0.03; let c: f32 = 2.43; let d: f32 = 0.59; let e: f32 = 0.14;
+  return clamp((v * (a * v + vec3f(b))) / (v * (c * v + vec3f(d)) + vec3f(e)), vec3f(0.0), vec3f(1.0));
 }
 
 
@@ -162,16 +172,16 @@ fn fbm2(p: vec3f, roughness: f32) -> f32 {
 
 fn fbm15RoughHalf(p: vec3f) -> f32 {
   var v: f32 = 0.0; var a: f32 = 0.5; var f: f32 = 1.0;
-  for (var i: u32 = 0u; i < 6u; i++) {
+  for (var i: u32 = 0u; i < 15u; i++) {
     v = v + a * (snoise(p * f) * 0.5 + 0.5);
     f = f * 2.0; a = a * 0.5;
   }
-  return v * cFbm6HalfInvNorm;
+  return v * cFbm15HalfInvNorm;
 }
 
 fn fbm15(p: vec3f, roughness: f32) -> f32 {
   var v: f32 = 0.0; var a: f32 = 0.5; var f: f32 = 1.0; var n: f32 = 0.0;
-  for (var i: u32 = 0u; i < 8u; i++) {
+  for (var i: u32 = 0u; i < 15u; i++) {
     v = v + a * snoise01(p * f); n = n + a; f = f * 2.0; a = a * roughness;
   }
   return v / max(n, 1e-4);
@@ -271,10 +281,7 @@ fn sampleFlame(point: vec3f) -> vec4f {
 
   let cr4 = 1.0 - gxRaw;
   let fc1 = sampleFloatCurve001(cr4);
-  let nozzleT = gxRaw;
-  let nozzleExp = exp(-pow(nozzleT * 3.8, 1.35)); // 1.0 at nozzle -> 0.45 at 0.2 -> 0.08 at 0.5 -> 0.006 at 1.0
-  let coreBoost = 1.0 + gThrottleSat * 0.32 * nozzleExp;
-  let intensityFalloff = mix(fc1, nozzleExp, 0.62) * 9.0 * gThrottleSat * coreBoost;
+  let intensityFalloff = fc1 * 9.0 * gThrottleSat;
   if (intensityFalloff == 0.0) { return vec4f(0.0, 0.0, 0.0, 0.0); }
 
   let coneFactor = fract(abs(gxRaw + gConeOffsetDiv5) * gConesSafe);
@@ -351,29 +358,8 @@ fn sampleFlame(point: vec3f) -> vec4f {
 
   let colorMix = sampleColorRamp003Factor(gxRaw);
   var emissionColor = mixVec3(fire.leadingColor.xyz, fire.trailingColor.xyz, colorMix);
-
-  let nozzleDense = 1.0 + nozzleExp * 0.7;
-  var density = emissionStrength * cVolumeDensityScale * nozzleDense;
-  let alphaBoost = 1.0 + nozzleExp * 0.32;
-  density = density * alphaBoost;
+  var density = emissionStrength * cVolumeDensityScale;
   return vec4f(emissionColor * emissionStrength, density);
-}
-
-fn ACESFilmic(x: vec3f) -> vec3f {
-  var y: vec3f = x * 0.6;
-  let a: f32 = 2.51; let b: f32 = 0.03; let c: f32 = 2.43; let d: f32 = 0.59; let e: f32 = 0.14;
-  return clamp((y * (a * y + vec3f(b))) / (y * (c * y + vec3f(d)) + vec3f(e)), vec3f(0.0), vec3f(1.0));
-}
-
-fn linearToSRGB(c: vec3f) -> vec3f {
-  let lo = c * 12.92;
-  let hi = 1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0/2.4)) - vec3f(0.055);
-  let isHi = step(vec3f(0.0031308), c);
-  return vec3f(
-    mix(lo.x, hi.x, isHi.x),
-    mix(lo.y, hi.y, isHi.y),
-    mix(lo.z, hi.z, isHi.z)
-  );
 }
 
 @fragment
@@ -383,8 +369,8 @@ fn fs_main(@location(0) localPosition: vec3f) -> @location(0) vec4f {
   gThrottleSat = clamp(fire.throttle, 0.0, 1.0);
   gLoc = vec3f(1.0 - gThrottleSat, 1.0, -1.0);
   gToMinMap2 = mix(1.0, 0.5, clamp(fire.turbulenceFactor, 0.0, 1.0));
-  gScrollY = fire.time * -9.5;
-  gTurbScroll = fire.time * -18.0;
+  gScrollY = fire.time * -2.5999999046325684;
+  gTurbScroll = fire.time * -5.0;
   gConesSafe = max(fire.cones, 0.001);
   gConeOffsetDiv5 = fire.coneOffset * 0.2;
   gIsX = step(0.5, fire.jetAxis.x);
@@ -412,22 +398,10 @@ fn fs_main(@location(0) localPosition: vec3f) -> @location(0) vec4f {
     if (travel >= tFar) { break; }
   }
   if (dot(accumColor, accumColor) < 1e-12) { discard; }
-  var alpha = 1.0 - exp(-accumTau * cAlphaAbsorption);
-  if (alpha < 0.008) { discard; }
+  let alpha = 1.0 - exp(-accumTau * cAlphaAbsorption);
   let hdr = accumColor * cRadianceScale;
-  let mapped = ACESFilmic(hdr);
-  let lo = mapped * 12.92;
-  let hi = 1.055 * pow(max(mapped, vec3f(0.0)), vec3f(1.0/2.4)) - vec3f(0.055);
-  let isHi = step(vec3f(0.0031308), mapped);
-  let srgb = vec3f(
-    mix(lo.x, hi.x, isHi.x),
-    mix(lo.y, hi.y, isHi.y),
-    mix(lo.z, hi.z, isHi.z)
-  );
-  let lum = dot(srgb, vec3f(0.2126, 0.7152, 0.0722));
-  alpha = alpha * clamp(lum * 2.4, 0.0, 1.0);
-  alpha = min(alpha, lum * 1.9 + 0.08);
-  if (alpha < 0.008) { discard; }
+  let mapped = tonemapAces(hdr * 0.6);
+  let srgb = linearToSrgb3(mapped);
   return vec4f(srgb, clamp(alpha, 0.0, 1.0));
 }
 `;

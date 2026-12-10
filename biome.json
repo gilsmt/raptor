@@ -2,47 +2,20 @@
     "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
     "extends": [
         "ultracite/biome/core",
-        "ultracite/biome/next",
-        "ultracite/biome/react"
+        "ultracite/biome/react",
+        "ultracite/biome/next"
     ],
-    "formatter": {
-        "indentWidth": 4
-    },
-    "javascript": {
-        "formatter": {
-            "indentWidth": 4,
-            "quoteStyle": "double"
-        }
-    },
-    "json": {
-        "formatter": {
-            "indentWidth": 4
-        }
-    },
-    "assist": {
-        "actions": {
-            "source": {
-                "organizeImports": "on",
-                "useSortedAttributes": "on",
-                "useSortedKeys": "on"
-            }
-        }
-    },
-    "css": {
-        "parser": {
-            "tailwindDirectives": true
-        }
-    },
+    "formatter": { "indentWidth": 4 },
+    "javascript": { "formatter": { "indentWidth": 4 } },
+    "json": { "formatter": { "indentWidth": 4 } },
     "linter": {
         "rules": {
             "performance": {
                 "noNamespaceImport": "off"
             },
             "style": {
-                "noIncrementDecrement": "off"
-            },
-            "suspicious": {
-                "noUnknownAttribute": "off"
+                "noIncrementDecrement": "off",
+                "noNonNullAssertion": "off"
             }
         }
     }

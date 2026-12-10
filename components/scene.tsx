@@ -25,12 +25,9 @@ import {
 import { ROCKET_FIRE_WGSL } from "@/lib/rocket-fire.wgsl";
 
 const GLTF_PATH = "/models/rocket-fire.gltf";
-const leadingLinear = new THREE.Color("#406EFF");
-const trailingLinear = new THREE.Color("#FE5F1E");
-const throttleDefault = 1;
-
-const FIRE_SPEED = 1.1;
-const AFTERBURNER_EXTRA = 1.6; // extra when throttle ~1
+const LEADING_LINEAR = new THREE.Color("#406EFF");
+const TRAILING_LINEAR = new THREE.Color("#FE5F1E");
+const THROTTLE_DEFAULT = 1;
 
 const DEFAULTS = {
     brightnessExponential: 1,
@@ -41,19 +38,19 @@ const DEFAULTS = {
     conesMin: 0.25,
     conesStep: 0.01,
     leadingColor: [
-        leadingLinear.r,
-        leadingLinear.g,
-        leadingLinear.b,
+        LEADING_LINEAR.r,
+        LEADING_LINEAR.g,
+        LEADING_LINEAR.b,
         1,
     ] as const,
-    throttle: throttleDefault,
+    throttle: THROTTLE_DEFAULT,
     throttleMax: 1,
     throttleMin: 0,
     throttleStep: 0.01,
     trailingColor: [
-        trailingLinear.r,
-        trailingLinear.g,
-        trailingLinear.b,
+        TRAILING_LINEAR.r,
+        TRAILING_LINEAR.g,
+        TRAILING_LINEAR.b,
         1,
     ] as const,
     turbulenceFactor: 0.899_999_976_158_142_1,
@@ -155,6 +152,7 @@ function isRocketFireMaterial(material: THREE.Material): boolean {
 const OPAQUE_WGSL = /* wgsl */ `
 struct Camera {
   viewProjection: mat4x4f,
+  worldPosition: vec3f,
 }
 struct Model {
   model: mat4x4f,
@@ -168,6 +166,36 @@ struct Material {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> model: Model;
 @group(0) @binding(2) var<uniform> material: Material;
+
+fn agxDefaultContrastApprox(x: vec3f) -> vec3f {
+  var a = x * (vec3f(0.012) * x + vec3f(0.536) * 0.5);
+  a = a / (vec3f(0.012) * x * x + vec3f(0.428) * x + vec3f(0.08));
+  return a;
+}
+fn agxLook(lut: vec3f) -> vec3f {
+  let offset = vec3f(0.0, 0.0, 0.0);
+  let slope = vec3f(1.0);
+  let power = vec3f(1.0);
+  let sat = 1.0;
+  var c = lut;
+  c = pow(c, power);
+  c = c * slope + offset;
+  let luma = dot(c, vec3f(0.2722287168, 0.6740817658, 0.0536895174));
+  c = mix(vec3f(luma), c, sat);
+  return c;
+}
+fn agxTonemap(c: vec3f) -> vec3f {
+  let lin = c * 0.6;
+  let agx = agxDefaultContrastApprox(lin);
+  return agxLook(agx);
+}
+fn linearToSrgb(v: f32) -> f32 {
+  if (v <= 0.0031308) { return v * 12.92; }
+  return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+fn linearToSrgb3(c: vec3f) -> vec3f {
+  return vec3f(linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b));
+}
 
 struct VertexInput {
   @location(0) position: vec3f,
@@ -192,17 +220,34 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
   let N = normalize(input.normal);
-  let lightDir0 = normalize(vec3f(5.5, 4.5, 6.0));
-  let lightDir1 = normalize(vec3f(-5.0, 1.5, -4.0));
-  let lightDir2 = normalize(vec3f(0.0, 7.0, 2.0));
-  let ndl0 = max(dot(N, lightDir0), 0.0);
-  let ndl1 = max(dot(N, lightDir1), 0.0) * 0.35;
-  let ndl2 = max(dot(N, lightDir2), 0.0) * 0.18;
-  let diffuse = ndl0 * 1.0 + ndl1 * 0.45 + ndl2 * 0.22;
-  var base = material.color * 1.04;
-  base = base * (0.18 + 0.82 * diffuse);
-  let spec = pow(max(dot(N, normalize(lightDir0 + vec3f(0.0, 0.0, 1.0))), 0.0), 32.0) * material.metalness * 0.12;
-  base = base + vec3f(spec);
+  let V = normalize(camera.worldPosition - input.worldPos);
+  let sunDir = normalize(vec3f(5.5, 4.5, 6.0));
+  let fillDir = normalize(vec3f(-4.2, 1.8, -3.2));
+  let sunCol = vec3f(1.0, 0.95, 0.88);
+  let fillCol = vec3f(0.58, 0.64, 0.78);
+  let ambient = vec3f(0.018, 0.018, 0.022) * 0.55;
+  let ndlSun = max(dot(N, sunDir), 0.0);
+  let ndlFill = max(dot(N, fillDir), 0.0);
+  let envDiff = vec3f(0.06, 0.07, 0.08) * clamp(N.y * 0.5 + 0.5, 0.0, 1.0) * 0.18;
+  let sunLight = sunCol * ndlSun * 1.05;
+  let fillLight = fillCol * ndlFill * 0.28;
+  let diffuse = ambient + envDiff + sunLight + fillLight;
+  var base = material.color * diffuse;
+  let H = normalize(sunDir + V);
+  let rough = clamp(material.roughness, 0.04, 1.0);
+  let NdotH = max(dot(N, H), 0.0);
+  let specPow = mix(120.0, 8.0, rough);
+  let spec = pow(NdotH, specPow) * material.metalness * 0.34 * ndlSun;
+  let NdotV = max(dot(N, V), 0.0);
+  let fresnel = pow(1.0 - NdotV, 5.0) * material.metalness * 0.22;
+  base = base + vec3f(spec) * 0.9 + vec3f(fresnel) * 0.14;
+  let ao = clamp(pow(max(0.0, N.y * 0.5 + 0.5), 1.2) * 0.92 + 0.08, 0.0, 1.0);
+  base = base * ao;
+  let rim = pow(1.0 - NdotV, 3.5) * 0.035 * (1.0 - rough * 0.7);
+  base = base + vec3f(rim);
+  base = agxTonemap(base);
+  base = linearToSrgb3(base);
+  base = clamp(base, vec3f(0.0), vec3f(1.0));
   return vec4f(base, 1.0);
 }
 `;
@@ -429,26 +474,15 @@ export function Scene() {
                 return;
             }
 
-            const SCENE_SCALE = 0.7;
-            canvasSurface = surface(gpu, canvas, { dpr: [1, 1] });
-            const initialSize: [number, number] = [
-                Math.max(
-                    1,
-                    canvas.clientWidth * (globalThis.devicePixelRatio ?? 1)
-                ),
-                Math.max(
-                    1,
-                    canvas.clientHeight * (globalThis.devicePixelRatio ?? 1)
-                ),
-            ];
-            const w = Math.max(1, Math.floor(initialSize[0]));
-            const h = Math.max(1, Math.floor(initialSize[1]));
-            const sw = Math.max(1, Math.floor(w * SCENE_SCALE));
-            const sh = Math.max(1, Math.floor(h * SCENE_SCALE));
-            sceneTarget = target(gpu, { depth: true, size: [sw, sh] });
+            canvasSurface = surface(gpu, canvas, { dpr: [1, 2] });
+            const [initialWidth, initialHeight] = canvasSurface.size;
+            sceneTarget = target(gpu, {
+                depth: true,
+                size: [initialWidth, initialHeight],
+            });
 
             cam = perspectiveCamera({
-                aspect: w / h,
+                aspect: initialWidth / initialHeight,
                 far: 100,
                 fov: 45,
                 near: 0.1,
@@ -467,13 +501,8 @@ export function Scene() {
                 if (disposed || !cam || !sceneTarget) {
                     return;
                 }
-                const nw = Math.max(1, width);
-                const nh = Math.max(1, height);
-                sceneTarget.resize([
-                    Math.max(1, Math.floor(nw * SCENE_SCALE)),
-                    Math.max(1, Math.floor(nh * SCENE_SCALE)),
-                ]);
-                cam.set({ aspect: nw / nh });
+                sceneTarget.resize([width, height]);
+                cam.set({ aspect: width / height });
             });
 
             const present = effect(gpu, PRESENT_WGSL, {
@@ -589,7 +618,7 @@ export function Scene() {
             );
             fallbackFireDraw = draw(gpu, {
                 blend: "alpha",
-                constants: { MARCH_STEPS: 16 },
+                constants: { MARCH_STEPS: 48 },
                 cull: "none",
                 depth: { compare: "less-equal", write: false },
                 geometry: fallbackFireGeo,
@@ -671,20 +700,14 @@ export function Scene() {
                         ) {
                             continue;
                         }
-                        (m as THREE.MeshStandardMaterial).color.multiplyScalar(
-                            1.04
+                        const st = m as THREE.MeshStandardMaterial;
+                        st.color.setRGB(
+                            0.800_000_011_920_929,
+                            0.800_000_011_920_929,
+                            0.800_000_011_920_929
                         );
-                        (m as THREE.MeshStandardMaterial).metalness = Math.max(
-                            (m as THREE.MeshStandardMaterial).metalness,
-                            0.96
-                        );
-                        (m as THREE.MeshStandardMaterial).roughness =
-                            THREE.MathUtils.clamp(
-                                (m as THREE.MeshStandardMaterial).roughness *
-                                    0.62,
-                                0.12,
-                                0.24
-                            );
+                        st.metalness = 1.0;
+                        st.roughness = 0.290_909_111_499_786_4;
                     }
                 });
 
@@ -796,7 +819,7 @@ export function Scene() {
                         geometries.push(fireGeo);
                         const fireDraw = draw(gpu!, {
                             blend: "alpha",
-                            constants: { MARCH_STEPS: 20 },
+                            constants: { MARCH_STEPS: 48 },
                             cull: "none",
                             depth: { compare: "less-equal", write: false },
                             geometry: fireGeo,
@@ -861,23 +884,15 @@ export function Scene() {
                         );
                         geometries.push(vgpuGeo);
                         let baseColor: [number, number, number] = [
-                            0.92, 0.92, 0.93,
+                            0.800_000_011_920_929, 0.800_000_011_920_929,
+                            0.800_000_011_920_929,
                         ];
-                        let roughness = 0.18;
-                        let metalness = 0.96;
+                        let roughness = 0.290_909_111_499_786_4;
+                        let metalness = 1.0;
                         for (const m of mats) {
                             if (m instanceof THREE.MeshStandardMaterial) {
-                                baseColor = [
-                                    m.color.r * 1.04,
-                                    m.color.g * 1.04,
-                                    m.color.b * 1.04,
-                                ];
-                                roughness = THREE.MathUtils.clamp(
-                                    m.roughness * 0.62,
-                                    0.12,
-                                    0.24
-                                );
-                                metalness = Math.max(m.metalness, 0.96);
+                                baseColor = [m.color.r, m.color.g, m.color.b];
+                                ({ metalness, roughness } = m);
                                 break;
                             }
                         }
@@ -887,7 +902,10 @@ export function Scene() {
                             geometry: vgpuGeo,
                             label: `rocket-opaque-${child.name || "mesh"}`,
                             set: {
-                                camera: { viewProjection: cam!.viewProjection },
+                                camera: {
+                                    viewProjection: cam!.viewProjection,
+                                    worldPosition: cam!.worldPosition,
+                                },
                                 material: {
                                     color: baseColor,
                                     metalness,
@@ -942,13 +960,8 @@ export function Scene() {
                     controls.update(t.deltaTime);
                 }
 
-                const rawTime = t.time;
-                const throttle = debugRef.current.throttle;
-                const speed =
-                    FIRE_SPEED +
-                    throttle * AFTERBURNER_EXTRA +
-                    throttle * throttle * 0.9;
-                const fireTime = rawTime * speed;
+                const { throttle } = debugRef.current;
+                const fireTime = t.time;
                 const camWorldPos = cam
                     ? new THREE.Vector3(
                           cam.worldPosition[0]!,
@@ -1013,14 +1026,16 @@ export function Scene() {
                 }
                 for (const e of opaqueEntries) {
                     e.draw.set({
-                        camera: { viewProjection: cam!.viewProjection },
+                        camera: {
+                            viewProjection: cam!.viewProjection,
+                            worldPosition: cam!.worldPosition,
+                        },
                     });
                 }
 
                 if (!(sceneTarget && canvasSurface)) {
                     return;
                 }
-                present.set({ sceneTex: sceneTarget.color });
 
                 frame.pass(
                     {
@@ -1045,6 +1060,7 @@ export function Scene() {
                         }
                     }
                 );
+                present.set({ sceneTex: sceneTarget.color });
                 frame.pass(canvasSurface, present);
             });
         })();
@@ -1073,16 +1089,10 @@ export function Scene() {
     }, []);
 
     return (
-        <div className="h-full min-h-dvh w-full">
+        <div className="relative size-full min-h-dvh">
             <DebugPanel debug={debug} onDebugChange={onDebugChange} />
-            {/* vgpu owns the canvas — one surface per canvas (see Surface docs). No drei Canvas, no R3F. */}
-            <canvas
-                className="block h-[100dvh] w-full"
-                ref={canvasRef}
-                style={{ display: "block", height: "100dvh", width: "100%" }}
-            />
-            {/* Fallback for browsers without WebGPU — vgpu init will throw VGPU-RING1-UNSUPPORTED */}
-            <noscript>This experiment requires WebGPU.</noscript>
+            <canvas className="block h-dvh w-full" ref={canvasRef} />
+            <noscript>This scene requires WebGPU.</noscript>
         </div>
     );
 }
